@@ -26,15 +26,59 @@ class EcsTools
     exec("ssh -t #{HOST} 'docker run --rm -ti shell /bin/sh'")
   end
 
-  # https://github.com/jorgebastida/awslogs
+  # Lists CloudWatch log groups, or follows new log lines from every stream in
+  # one group. Uses the AWS SDK and whatever credentials are active (for
+  # example, an `assume --exec` session), like the rest of the deploy tool.
+  LOG_LOOKBACK_SECONDS = 5 * 60
+  LOG_POLL_SECONDS = 2
+
   def logs(group)
-    if group.nil?
-      puts "first parameter is the group"
-      system('awslogs groups')
-      exit
+    require 'aws-sdk-cloudwatchlogs'
+    client = Aws::CloudWatchLogs::Client.new
+
+    if group.nil? || group.empty?
+      puts 'Usage: bin/tail_logs <log group>'
+      puts 'Log groups:'
+      client.describe_log_groups.each_page do |page|
+        page.log_groups.each { |log_group| puts "  #{log_group.log_group_name}" }
+      end
+      return
     end
 
-    exec("awslogs get #{group} ALL --watch")
+    follow_log_group(client, group)
+  rescue Aws::Errors::MissingCredentialsError, Aws::Sigv4::Errors::MissingCredentialsError
+    abort 'No AWS credentials found. Start a credentialed session first (for example, assume --exec).'
+  rescue Aws::CloudWatchLogs::Errors::ResourceNotFoundException
+    abort "Log group #{group} was not found. Run bin/tail_logs with no argument to list log groups."
+  rescue Interrupt
+    puts
+  end
+
+  private def follow_log_group(client, group)
+    puts "Following #{group} (press Ctrl+C to stop)"
+    start_time = ((Time.now.to_i - LOG_LOOKBACK_SECONDS) * 1000)
+    seen = {}
+
+    loop do
+      newest = start_time
+      client.filter_log_events(log_group_name: group, start_time: start_time).each_page do |page|
+        page.events.each do |event|
+          next if seen[event.event_id]
+
+          seen[event.event_id] = event.timestamp
+          newest = event.timestamp if event.timestamp > newest
+          time = Time.at(event.timestamp / 1000.0).utc.strftime('%Y-%m-%d %H:%M:%S')
+          puts "#{time} #{event.log_stream_name} #{event.message}"
+        end
+      end
+
+      # Ask again from the newest line seen. Lines that share that timestamp
+      # come back again, so remember them; forget anything older.
+      start_time = newest
+      seen.delete_if { |_id, timestamp| timestamp < start_time }
+      $stdout.flush
+      sleep LOG_POLL_SECONDS
+    end
   end
 
   def poll_state_until_stable!(cluster, failures: false, expected_task_definitions: {})
